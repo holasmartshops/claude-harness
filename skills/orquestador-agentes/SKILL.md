@@ -1,0 +1,148 @@
+---
+name: orquestador-agentes
+description: Orquestador estilo Antigravity para Claude Code. La sesión actúa como Manager, separa la gestión de la ejecución con artefactos en disco (task.md, implementation_plan.md, walkthrough.md), elige el modelo de cada subagente según la tarea para gastar pocos tokens, aísla los workers en git worktrees y verifica en contexto limpio. Úsala para proyectos de varios frentes (un hito, un ADR, un plan largo) que no caben en una sola sesión.
+argument-hint: "Objetivo, o ruta del handoff/ADR que lo describe"
+disable-model-invocation: true
+---
+
+# Orquestador de agentes (Claude Code)
+
+La sesión que carga esta skill es el **Manager**: descompone el trabajo, despacha subagentes, integra y verifica. Escribe código solo cuando delegarlo cuesta más que hacerlo.
+
+## 0. Precedencia
+1. El `AGENTS.md` del workspace y el `~/.claude/CLAUDE.md` mandan sobre esta skill: Git, commits, carpetas protegidas, modelos fijados y pasos que solo hace el usuario.
+2. Si una regla del proyecto choca con esta skill, se sigue la del proyecto y se avisa en una línea.
+3. Si el usuario pide otra cosa en el chat, eso manda.
+
+## 1. Presupuesto de contexto
+El contexto del Manager es el recurso escaso. Todo lo que no sea una decisión se queda en disco o en el subagente.
+- **Tope y handoff: los maneja el plugin `harness`** (ventana de 283k, una autocompactación y después handoff a 250k). Cuando el harness pide el handoff, se sigue su instrucción tal cual; el handoff apunta a `.orchestrator/task.md` en vez de copiar el plan. En la app de escritorio, el relevo solo es automático si se sigue §4.1.
+- **Estado en disco:** `.orchestrator/` (§2) es la memoria. Si la sesión se compacta o se corta, se retoma leyendo `task.md` y nada más. Por eso `task.md` se actualiza al cerrar cada lote, no al final.
+- **Lecturas del Manager:**
+  - no leer archivos grandes ni diffs completos: usar `git diff --stat`, `grep -n` y rangos con `sed -n`;
+  - los archivos que el `AGENTS.md` declara grandes, nunca.
+- **Reportes de los subagentes:** como máximo 25 líneas, con veredicto, archivos tocados, comandos ejecutados y su salida recortada a lo que prueba el resultado. Pedirlo en cada brief.
+- **Briefs:** como máximo unas 60 líneas. Rutas y secciones, no contenido pegado. El subagente lee lo que necesita.
+- **Tamaño de cada tarea:** que un worker la cierre leyendo unos 8 archivos o menos. Si no cabe, se parte en tareas más chicas.
+
+## 2. Artefactos (`.orchestrator/`)
+Van en la raíz del workspace. La primera vez que se crean, agregar `.orchestrator/` al `.gitignore`: son estado de trabajo, no se versionan. Si el `AGENTS.md` dice dónde van los pendientes, se respeta.
+- **`task.md`:** checklist viva. Cada tarea es una línea `[ ]` pendiente, `[/]` en curso, `[x]` verificada o `[!]` bloqueada (con motivo), con su id (`T1`, `T2`…), modelo, worktree y dependencias. Las tareas que solo puede hacer el usuario se marcan `👤`.
+- **`implementation_plan.md`:** una sección por tarea. Lleva el objetivo, los archivos que toca, la interfaz o contrato, los riesgos y un **criterio de aceptación ejecutable** (un comando, una captura o una medición), no una descripción.
+- **`walkthrough.md`:** evidencia por tarea cerrada: comandos ejecutados, salida real recortada y `git diff --stat`. Sin evidencia ejecutable, la tarea no está `[x]`.
+
+## 3. Elegir quién hace cada tarea
+Se decide tarea por tarea, de la opción más barata a la más cara. Se sube de nivel solo cuando la de abajo no alcanza.
+
+| Señal de la tarea | Quién | `model` | `effort` |
+|---|---|---|---|
+| Hasta unas 5 llamadas, objetivo conocido; edición de hasta unas 15 líneas en un archivo; correr un comando de verificación | **El Manager, sin agente** | — | — |
+| Búsqueda amplia de solo lectura: mapear archivos, inventarios, encontrar dónde vive algo | `subagent_type: "Explore"` | `haiku` | `low` |
+| Ejecución pesada y acotada que no necesita skills, MCP ni navegador de Claude Code: leer mucho, implementar una tarea ya definida, ediciones mecánicas, investigar en la web | **agente Neon** (§3.1) | `gemini-4-neon` | `medium` (`high` si es difícil) |
+| Tarea acotada con archivos exactos y pasos claros: script, test, documento, UI chica, exportación, armar un cuaderno | worker | `sonnet` | `medium` |
+| Diseño, lógica nueva multiarchivo, rendimiento, bug sin causa conocida, integración entre frentes | worker | `opus` | `medium` |
+| Verificar un cambio multiarchivo o visual; segundo intento de una tarea `opus` que falló | verificador o worker | `opus` | `high` |
+
+Reglas del enrutamiento:
+- **Primera pregunta del Manager:** ¿el plan ya resolvió el cómo? Si sí, y el worker solo ejecuta contra un criterio de aceptación, va a Neon o `sonnet`. Si el worker tiene que decidir (causa desconocida, diseño, elegir entre enfoques), va a `opus`. Cuando se pueda, el Manager razona en `implementation_plan.md` para que la tarea baje de nivel.
+- **Parámetros del `Agent`:** `model` acepta `"haiku"`, `"sonnet"`, `"opus"` o `"fable"` (no IDs como `claude-opus-5-5`). Siempre se pone explícito: sin `model`, el worker usa `CLAUDE_CODE_SUBAGENT_MODEL` si está en `~/.claude/settings.json` (o el modelo de la sesión), que no siempre es el que pide la tabla. `effort` va explícito porque esta skill lo pide.
+- **Modelo fijado por el proyecto:** si el `AGENTS.md` fija modelo o effort, se usa ese, salvo que el usuario autorice la tabla de arriba.
+- **Escalado:**
+  1. Si una tarea falla, se reintenta una vez con el mismo modelo y el error exacto.
+  2. Si vuelve a fallar, se sube un nivel (Neon → `sonnet` → `opus` → `opus` `high`).
+  3. Al tercer fallo se para y se le lleva al usuario el diagnóstico.
+- **`fable`:** no se usa para workers salvo que el usuario lo pida.
+- **Concurrencia:** como máximo 4 workers a la vez, y solo si no comparten archivos. Si dos tareas tocan el mismo archivo, van en serie.
+- **`Workflow`:** no se usa salvo que el usuario lo pida con sus palabras. El despacho normal es con `Agent`.
+- **Esfuerzo:** `xhigh` y `max` nunca, en ningún modelo. Según benchmarks de terceros, cuestan el doble o el triple por 1–4 puntos.
+
+### 3.1 Agentes Neon (Gemini 4 Neon vía Antigravity)
+Solo si la máquina tiene Antigravity con `~/.gemini/bin/agy.exe`; si no, esa fila de la tabla pasa a `sonnet`.
+Gastan la cuota de Google AI Pro (sesión de Antigravity), no la de Claude. No se usan los modelos Claude que ofrece Antigravity.
+- **Lanzar** (en Herdr aparece como hija de la sesión en el sidebar):
+  `hc run --bg --no-notify --name neon-T<id> --cwd "<worktree o carpeta>" -- ~/.gemini/bin/agy.exe -p "<brief>" --model gemini-4-neon --effort medium`
+  Fuera de Herdr (`HC_TERMINAL_ID` vacío): el mismo `agy` con Bash en `run_in_background`. En la app de escritorio, en primer plano (§4.1).
+- **Aislamiento:** `isolation: "worktree"` no aplica. Si escribe código, el Manager crea el worktree (`git worktree add`) y se lo pasa en `--cwd`. La integración sigue §4 fase 3.
+- **Esperar y leer:** `hc wait --children all --json` en `run_in_background` (da el `exit_code` de cada hija); la respuesta se lee con `hc read <t> | tail`. Un modelo inválido sale con código 1.
+- **Brief:** el mismo de `sonnet` (§4 fase 2, con tiempo esperado y `estado.log`), con rutas absolutas, terminado en «responde solo con el reporte o el error». Neon arranca en frío.
+- **Vigilar (fase 2, paso 8):** igual, pero se corta con `hc kill <t>` en vez de `TaskStop`. Como freno extra, `--print-timeout <tiempo esperado × 2>m`.
+- **Concurrencia:** cuenta dentro del máximo de 4 workers.
+- **Siempre `-p`, nunca `-i`:** en una carpeta nueva (un worktree, por ejemplo), `-i` se queda en «Trust this folder?» y no avanza; `-p` no pregunta.
+- **Probado:**
+  - en `-p` ejecuta comandos de shell y edita archivos sin pedir permiso;
+  - tres en paralelo y rutas con espacios funcionan;
+  - `--effort medium` aplica (la barra dice «Gemini 4 Neon · medium»);
+  - `--print-timeout` corta y sale con código 3;
+  - si muere el programa padre, la hija muere con él; con `--outlive-parent`, no;
+  - sin `--no-notify`, Herdr escribe en la sesión padre, al terminar, una nota con el código de salida y las últimas líneas (llega como mensaje del usuario).
+- **Ojo:** un comando que pide confirmación en la consola (p. ej. `Invoke-WebRequest` en PowerShell 5.1) deja al agente esperando para siempre, y Herdr no lo marca. Lo detecta el paso 8, por falta de líneas nuevas en `estado.log`.
+
+## 4. Ciclo
+
+### Fase 1 — Reconocer y planear
+1. Leer el objetivo (argumento, handoff o ADR) y las reglas del proyecto (`AGENTS.md`).
+2. Mapear lo que falte: si son pocas llamadas, el Manager lo hace; si es amplio, con `Explore`/`haiku`.
+3. Escribir `implementation_plan.md` y `task.md`. Marcar las dependencias, las tareas que corren en paralelo y las `👤`.
+4. **Pedir OK al usuario solo si el plan incluye algo irreversible o hacia afuera**: commits o push cuando el proyecto lo exige, migraciones o borrados, publicar, crear cuentas, gastar créditos o dinero, tocar carpetas protegidas. Si no, pasar a la fase 2.
+
+### Fase 2 — Despachar
+1. Lanzar en **un solo mensaje** las tareas independientes del lote.
+2. Cada worker que escribe código va con `isolation: "worktree"`.
+3. **Brief para `opus`:** objetivo, archivos y secciones relevantes, restricciones del proyecto que le tocan, criterio de aceptación y formato del reporte. Sin microgestionar pasos.
+4. **Brief para `sonnet` o `haiku`:** archivos exactos, pasos numerados, criterio de aceptación y formato del reporte.
+5. **Todo brief que escribe código incluye:**
+   - «No hagas commit ni push; deja los cambios sin commitear en tu worktree», salvo que el proyecto permita commits en ramas temporales;
+   - el comando que prueba el criterio de aceptación, y que su salida va en el reporte;
+   - lo que no debe tocar.
+6. **Todo brief, escriba código o no, incluye:**
+   - el **tiempo esperado** de la tarea en minutos;
+   - la ruta de un `estado.log` (en la carpeta de trabajo de la tarea) donde el worker anota una línea con la hora al empezar cada paso y antes de cada espera: qué espera y hasta cuándo;
+   - «Toda espera lleva plazo. Si te falta una respuesta, un permiso o un recurso (GPU, puerto, candado) y no llega en el plazo, termina con `BLOQUEADO: <qué falta>`; no te quedes esperando».
+7. Marcar `[/]` en `task.md` al despachar, con la hora, el tiempo esperado y la ruta del `estado.log`. Si la sesión se corta, con eso se sabe hasta dónde llegó cada worker.
+8. **Vigilar:** al despachar, programar con `CronCreate` (`recurring: false`) una revisión a la hora en que se cumple el tiempo esperado de cada worker. Al dispararse, si el worker no ha reportado:
+   - leer la última línea de su `estado.log`;
+   - si hay una línea de los últimos 10 minutos, reprogramar la revisión una vez;
+   - si no, cortarlo (`TaskStop`), marcar `[!]` en `task.md` con el último paso anotado y avisarle al usuario qué pasó. Un worker callado después de su tiempo esperado se trata como atorado, no como «sigue trabajando».
+
+### 4.1 En la app de escritorio (pestaña Code)
+Se sabe que es la app porque están las herramientas `mcp__ccd_session__*`. La app no deja abrir sesiones (`start_session`) en un turno que empezó con un aviso automático: el fin de un worker de fondo, un `CronCreate` o el mensaje de otra sesión. El relevo del harness necesita abrir una, así que en la app todo el ciclo corre dentro del turno en que el usuario dio la orden (probado el 4-dic-2026):
+- Workers con `Agent` en primer plano (`run_in_background: false` explícito), en paralelo en un solo mensaje. El turno sigue abierto mientras trabajan.
+- Nada en segundo plano: ni Bash con `run_in_background`, ni `Monitor`, ni `CronCreate`. El paso 8 de la fase 2 no aplica; el freno es el tiempo esperado del brief y «toda espera lleva plazo».
+- Neon: Bash en primer plano con `timeout: 600000` y `--print-timeout 9m`. Si la tarea pasa de 9 minutos, se parte o va a `sonnet`.
+- El turno no se cierra entre lotes (§5): se integra, se verifica y se despacha el siguiente lote en el mismo turno. Solo se cierra para una pregunta al usuario o al terminar.
+- Si aun así el handoff cae en un turno automático, el harness pide dejarlo como tarjeta de un clic (`own_initiative`).
+
+### Fase 3 — Integrar y verificar
+1. **Integrar** cada worktree con cambios en una rama de integración que salga de la rama base. La ruta del worktree viene en el resultado del `Agent`.
+   ```bash
+   git -C <worktree> add -N . && git -C <worktree> diff > .orchestrator/T<id>.patch
+   git apply --3way .orchestrator/T<id>.patch
+   ```
+2. **Verificar** con el nivel que pida el riesgo:
+   - **Criterio binario y barato** (un test o un comando): lo corre el Manager.
+   - **Cambio multiarchivo, visual o de rendimiento:** un verificador en contexto limpio (`opus` `high`, o `sonnet` `medium` si es mecánico). Su único input es la sección del plan, la lista de archivos de `git diff --stat` y la instrucción de leer el diff él mismo y ejecutar build, tests y la comprobación visual (navegador o captura) que diga el proyecto.
+3. **Si falla:** se reasigna con la salida exacta del fallo, según las reglas de escalado de §3.
+4. **Commits:** según el proyecto. Si exige OK, se le muestra al usuario `git diff --stat` y se espera, una vez por commit.
+
+### Fase 4 — Cerrar
+1. Marcar `[x]` solo lo verificado y escribir la evidencia en `walkthrough.md`.
+2. Limpiar los worktrees ya integrados y sus `.patch`.
+   - `git worktree remove --force <ruta>`: el worktree sigue con los cambios sin commitear, así que sin `--force` Git se niega.
+   - `git branch -D <rama-temporal>`.
+   - Nunca se hace esto antes de comprobar que el patch se aplicó.
+3. Actualizar la documentación que el proyecto mantenga (por ejemplo `docs/estado-del-proyecto.md`, en su lugar).
+4. Seguir el protocolo de cierre del proyecto: `git status` y proponer el push.
+
+## 5. Continuidad sin pedir permiso de más
+- Mientras haya tareas reversibles `[ ]` sin bloqueo, no se cierra el turno con «¿continúo?»: se despacha el siguiente lote.
+- **Se para y se pregunta**, en una sola pregunta, cuando:
+  - sigue un paso `👤`;
+  - toca un OK de commit;
+  - una acción es irreversible o hacia afuera;
+  - una tarea va en su tercer fallo;
+  - un worker termina con `BLOQUEADO` o se cortó por atorado (Fase 2, paso 8) y el Manager no puede darle lo que falta;
+  - el entorno de verificación da resultados incoherentes o necesita una acción del usuario.
+- El reporte al usuario lleva qué quedó verificado y con qué evidencia, y qué quedó sin verificar. No va una lista de próximos pasos que el Manager pudo haber hecho.
+
+## 6. Rechazar reportes sin evidencia
+Un worker que dice «funciona» o «los tests pasan» sin pegar la salida del comando no cierra la tarea: se le devuelve una vez pidiendo la salida. Un verificador que no ejecutó nada cuenta como no verificado.

@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/contexto.mjs\"" },
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" }
+      ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "mcp__ccd_session__start_session", "hooks": [
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" }
+      ] }
+    ],
+    "PreCompact": [
+      { "matcher": "auto", "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" } ] }
+    ],
+    "SessionStart": [
+      { "matcher": "startup|clear", "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" } ] },
+      { "matcher": "startup|clear|resume", "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/autoactivar.mjs\"" } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/compacta.mjs\"" } ] }
+    ]
+  }
+}

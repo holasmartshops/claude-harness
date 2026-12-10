@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "smartshops-harness",
+  "description": "Harness de Smartshops para Claude Code",
+  "owner": { "name": "Smartshops" },
+  "plugins": [
+    {
+      "name": "harness",
+      "description": "Una autocompactación por sesión y después handoff con /clear (automático en Herdr); tope opcional con handoff a una sesión nueva (tab de Herdr o Windows Terminal) y frenos. Incluye la skill orquestador-agentes.",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}

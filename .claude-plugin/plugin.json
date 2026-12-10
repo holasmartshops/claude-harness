@@ -1,0 +1,8 @@
+{
+  "name": "harness",
+  "version": "0.8.3",
+  "description": "Regla global: una autocompactación por sesión; la siguiente vez, handoff en archivo y /clear (automático dentro de Herdr). Además, tope opcional con handoff a otra sesión (/harness:activar): tab de Herdr o Windows Terminal. Incluye la skill /harness:orquestador-agentes (Manager que despacha subagentes y retoma desde .orchestrator/task.md).",
+  "author": {
+    "name": "Smartshops"
+  }
+}
